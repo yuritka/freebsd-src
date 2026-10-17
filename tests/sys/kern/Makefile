@@ -99,6 +99,7 @@ ATF_TESTS_SH+=	binmisc_test
 TEST_METADATA.binmisc_test+=	is_exclusive="true"
 ATF_TESTS_SH+=	coredump_phnum_test
 ATF_TESTS_SH+=	logsigexit_test
+TEST_METADATA.jail_jid_index+=	is_exclusive="true"
 ATF_TESTS_SH+=	jailmeta
 ATF_TESTS_SH+=	sonewconn_overflow
 TEST_METADATA.sonewconn_overflow+=	required_programs="python"

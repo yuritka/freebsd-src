@@ -453,7 +453,10 @@ jail_status()
 
 jail_start()
 {
-	local _j _jv _jid _id _name
+	local _j _jv _jid _id _name _status _pid _pids
+
+	_status=0
+	_pids=
 
 	if [ $# = 0 ]; then
 		return
@@ -474,11 +477,12 @@ jail_start()
 				echo $_id > /var/run/jail_${_name}.id
 			done
 		else
+			_status=1
 			cat $_tmp
 		fi
 		rm -f $_tmp
 		startmsg '.'
-		return
+		return $_status
 	;;
 	esac
 	if checkyesno jail_parallel_start; then
@@ -489,12 +493,16 @@ jail_start()
 		for _j in $@; do
 			_j=$(echo $_j | tr /. _)
 			_jv=$(echo -n $_j | tr -c '[:alnum:]' _)
-			parse_options $_j $_jv || continue
+			if ! parse_options $_j $_jv; then
+				_status=1
+				continue
+			fi
 
 			eval rc_flags=\${jail_${_jv}_flags:-$jail_flags}
 			eval command=\${jail_${_jv}_program:-$jail_program}
 			command_args="-i -f $_conf -c $_j"
 			(
+				_status=0
 				_tmp=`mktemp -t jail_${_j}` || exit 3
 				if $command $rc_flags $command_args \
 				    >> $_tmp 2>&1 </dev/null; then
@@ -502,14 +510,19 @@ jail_start()
 					_jid=$($jail_jls -j $_j jid)
 					echo $_jid > /var/run/jail_${_j}.id
 				else
+					_status=1
 					startmsg " cannot start jail " \
 					    "\"${_hostname:-${_j}}\": "
 					cat $_tmp
 				fi
 				rm -f $_tmp
+				exit $_status
 			) &
+			_pids="$_pids $!"
 		done
-		wait
+		for _pid in $_pids; do
+			wait $_pid || _status=1
+		done
 	else
 		#
 		# Start jails one-by-one when jail_parallel_start is NO.
@@ -517,7 +530,10 @@ jail_start()
 		for _j in $@; do
 			_j=$(echo $_j | tr /. _)
 			_jv=$(echo -n $_j | tr -c '[:alnum:]' _)
-			parse_options $_j $_jv || continue
+			if ! parse_options $_j $_jv; then
+				_status=1
+				continue
+			fi
 
 			eval rc_flags=\${jail_${_jv}_flags:-$jail_flags}
 			eval command=\${jail_${_jv}_program:-$jail_program}
@@ -529,6 +545,7 @@ jail_start()
 				_jid=$($jail_jls -j $_j jid)
 				echo $_jid > /var/run/jail_${_j}.id
 			else
+				_status=1
 				startmsg " cannot start jail " \
 				    "\"${_hostname:-${_j}}\": "
 				cat $_tmp
@@ -537,6 +554,7 @@ jail_start()
 		done
 	fi
 	startmsg '.'
+	return $_status
 }
 
 jail_stop()

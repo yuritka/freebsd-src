@@ -27,6 +27,7 @@ ATF_TESTS_C+=	jail_thread
 ATF_TESTS_C+=	jaildesc
 ATF_TESTS_C+=	jail_jid_index
 TEST_METADATA.jail_jid_index+=	is_exclusive="true"
+ATF_TESTS_C+=	hashmap_test
 ATF_TESTS_C+=	inotify_test
 ATF_TESTS_C+=	kill_zombie
 .if ${MK_OPENSSL} != "no"

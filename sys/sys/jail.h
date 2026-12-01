@@ -276,6 +276,7 @@ typedef enum {
 struct prison {
 	TAILQ_ENTRY(prison) pr_list;			/* (a) all prisons */
 	RB_ENTRY(prison) pr_jidlink;			/* (a) JID index */
+	LIST_ENTRY(prison) pr_namehash;			/* (a) hashtable by name */
 	int		 pr_id;				/* (c) prison id */
 	volatile u_int	 pr_ref;			/* (r) refcount */
 	volatile u_int	 pr_uref;			/* (r) user (alive) refcount */

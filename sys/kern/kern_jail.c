@@ -69,6 +69,7 @@
 #include <sys/sysctl.h>
 #include <sys/uuid.h>
 #include <sys/vnode.h>
+#include <sys/hash.h>
 
 #include <net/if.h>
 #include <net/vnet.h>
@@ -162,7 +163,14 @@ static void prison_jid_insert(struct prison *pr);
 static void prison_jid_remove(struct prison *pr);
 static struct prison * prison_lookup(int prid);
 static struct prison * prison_lookup_gt(int prid);
+static struct prison * prison_lookup_name(struct prison *root,
+		const char *name, u_int flags);
+static void prison_namehash_insert(struct prison *pr);
+static void prison_namehash_remove(struct prison *pr);
+
 RB_GENERATE_STATIC(prison_jid_tree, prison, pr_jidlink, prison_jid_cmp);
+static LIST_HEAD(prison_namehead, prison) *prison_namehash;
+static size_t prison_namehash_mask;
 
 static int get_next_prid(struct prison **insprp);
 static int get_next_deadid(struct prison **insprp);
@@ -199,6 +207,9 @@ static void prison_knote(struct prison *pr, long hint);
 #define PD_OP_FLAGS	0x07	/* Operation flags */
 #define PD_LOCK_FLAGS	0x70	/* Lock status flags */
 
+/* Flags for prison_lookup_name */
+#define PR_LOOKUP_ALLOW_DYING	0x01u	/* Allow a fallback to dying prison */
+#define PR_LOOKUP_LOCK		0x02u	/* Lock the prison */
 /*
  * Parameter names corresponding to PR_* flag values.  Size values are for kvm
  * as we cannot figure out the size of a sparse array, or an array without a
@@ -290,6 +301,8 @@ static int jail_default_devfs_rsnum = JAIL_DEFAULT_DEVFS_RSNUM;
 static unsigned jail_max_af_ips = 255;
 #endif
 
+#define PR_NAME_HASH_SIZE	(1 << 12)
+
 /* Check after both the JID tree and allprison have been updated. */
 #define PRISON_JID_ASSERT_ORDER(pr)				\
 	KASSERT(RB_NEXT(prison_jid_tree, &prison_jids, (pr)) == \
@@ -378,6 +391,13 @@ prison0_init(void)
 	uint8_t *file, *data;
 	size_t size;
 	char buf[sizeof(prison0.pr_hostuuid)];
+	struct hashalloc_args ha = {
+		.size = PR_NAME_HASH_SIZE,
+		.mtype = M_PRISON,
+		.mflags = M_WAITOK,
+		.lock = HASH_LOCK_NONE, /* use allprison_lock */
+		.head = HASH_HEAD_LIST,
+	};
 #ifdef MAC
 	int error __diagused;
 #endif
@@ -392,6 +412,9 @@ prison0_init(void)
 	prison0.pr_cpuset = cpuset_ref(thread0.td_cpuset);
 	prison0.pr_osreldate = osreldate;
 	strlcpy(prison0.pr_osrelease, osrelease, sizeof(prison0.pr_osrelease));
+
+	prison_namehash = hashalloc(&ha);
+	prison_namehash_mask = ha.size - 1;
 
 	/* If we have a preloaded hostuuid, use it. */
 	file = preload_search_by_type(PRISON0_HOSTUUID_MODULE);
@@ -1787,12 +1810,8 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 			namelc++;
 		}
 		if (namelc[0] != '\0') {
-			pnamelen =
-			    (ppr == &prison0) ? 0 : strlen(ppr->pr_name) + 1;
-			FOREACH_PRISON_CHILD(ppr, tpr) {
-				if (tpr == pr || !prison_isalive(tpr) ||
-				    strcmp(tpr->pr_name + pnamelen, namelc))
-					continue;
+			tpr = prison_lookup_name(ppr, namelc, 0);
+			if (tpr != NULL && tpr->pr_parent == ppr && tpr != pr) {
 				if (cuflags == JAIL_CREATE || pr != NULL) {
 					/*
 					 * Create, or update(jid): name must
@@ -1807,7 +1826,6 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 				pr = tpr;
 				mtx_lock(&pr->pr_mtx);
 				drflags |= PD_LOCKED;
-				break;
 			}
 			/*
 			 * Update: name must exist if no jid is specified.
@@ -2231,17 +2249,28 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 		FOREACH_PRISON_DESCENDANT_LOCKED(pr, tpr, descend)
 			tpr->pr_devfs_rsnum = rsnum;
 	}
-	if (namelc != NULL) {
+	if (namelc != NULL &&
+	    (created || strcmp(pr->pr_name + pnamelen, namelc) != 0)) {
+		if (!created)
+			prison_namehash_remove(pr);
+
 		if (ppr == &prison0)
 			strlcpy(pr->pr_name, namelc, sizeof(pr->pr_name));
 		else
 			snprintf(pr->pr_name, sizeof(pr->pr_name), "%s.%s",
 			    ppr->pr_name, namelc);
+
+		prison_namehash_insert(pr);
+
 		/* Change this component of child names. */
 		FOREACH_PRISON_DESCENDANT_LOCKED(pr, tpr, descend) {
+			prison_namehash_remove(tpr);
+
 			bcopy(tpr->pr_name + onamelen, tpr->pr_name + namelen,
 			    strlen(tpr->pr_name + onamelen) + 1);
 			bcopy(pr->pr_name, tpr->pr_name, namelen);
+
+			prison_namehash_insert(tpr);
 		}
 	}
 	if (path != NULL) {
@@ -3463,34 +3492,83 @@ prison_find_child(struct prison *mypr, int prid)
 	return (NULL);
 }
 
+static void
+prison_namehash_insert(struct prison *pr)
+{
+	uint32_t bucket;
+
+	sx_assert(&allprison_lock, SA_XLOCKED);
+	bucket = jenkins_hash(pr->pr_name, strlen(pr->pr_name), 0) &
+			prison_namehash_mask;
+	LIST_INSERT_HEAD(&prison_namehash[bucket], pr, pr_namehash);
+}
+
+static void
+prison_namehash_remove(struct prison *pr)
+{
+	sx_assert(&allprison_lock, SA_XLOCKED);
+	if (pr->pr_namehash.le_prev != NULL) {
+		LIST_REMOVE(pr, pr_namehash);
+		pr->pr_namehash.le_prev = NULL;
+		pr->pr_namehash.le_next = NULL;
+	}
+}
+
+/* prison lookup by fullname with flags: fallback to dying and/or looking it */
+static struct prison *
+prison_lookup_name(struct prison *root, const char *name, u_int flags)
+{
+	struct prison *pr, *deadpr;
+	char fullname[MAXHOSTNAMELEN];
+	size_t len;
+	uint32_t bucket;
+
+	sx_assert(&allprison_lock, SX_LOCKED);
+
+	if (root == &prison0)
+		len = strlcpy(fullname, name, sizeof(fullname));
+	else
+		len = snprintf(fullname, sizeof(fullname), "%s.%s",
+				root->pr_name, name);
+
+	if (len >= sizeof(fullname))
+		return (NULL);
+
+	bucket = jenkins_hash(fullname, len, 0) & prison_namehash_mask;
+
+	deadpr = NULL;
+	LIST_FOREACH(pr, &prison_namehash[bucket], pr_namehash) {
+		if (strcmp(pr->pr_name, fullname) != 0)
+			continue;
+		if (!prison_ischild(root, pr))
+			continue;
+
+		KASSERT(prison_isvalid(pr),
+				("Found invalid prison %p", pr));
+
+		if (prison_isalive(pr)) {
+			if (flags & PR_LOOKUP_LOCK)
+				mtx_lock(&pr->pr_mtx);
+			return (pr);
+		}
+		deadpr = pr;
+	}
+	/* There was no valid prison - perhaps there was a dying one. */
+	if (flags & PR_LOOKUP_ALLOW_DYING) {
+		if (deadpr != NULL && (flags & PR_LOOKUP_LOCK))
+			mtx_lock(&deadpr->pr_mtx);
+		return (deadpr);
+	}
+	return (NULL);
+}
+
 /*
  * Look for the name relative to mypr.  Returns a locked prison or NULL.
  */
 struct prison *
 prison_find_name(struct prison *mypr, const char *name)
 {
-	struct prison *pr, *deadpr;
-	size_t mylen;
-	int descend;
-
-	sx_assert(&allprison_lock, SX_LOCKED);
-	mylen = (mypr == &prison0) ? 0 : strlen(mypr->pr_name) + 1;
-	deadpr = NULL;
-	FOREACH_PRISON_DESCENDANT(mypr, pr, descend) {
-		if (!strcmp(pr->pr_name + mylen, name)) {
-			KASSERT(prison_isvalid(pr),
-			    ("Found invalid prison %p", pr));
-			if (prison_isalive(pr)) {
-				mtx_lock(&pr->pr_mtx);
-				return (pr);
-			}
-			deadpr = pr;
-		}
-	}
-	/* There was no valid prison - perhaps there was a dying one. */
-	if (deadpr != NULL)
-		mtx_lock(&deadpr->pr_mtx);
-	return (deadpr);
+	return prison_lookup_name(mypr, name, PR_LOOKUP_ALLOW_DYING | PR_LOOKUP_LOCK);
 }
 
 /*
@@ -3865,6 +3943,7 @@ prison_deref(struct prison *pr, int flags)
 					mac_prison_destroy(pr);
 #endif
 					pr->pr_state = PRISON_STATE_INVALID;
+					prison_namehash_remove(pr);
 					prison_jid_remove(pr);
 					TAILQ_REMOVE(&allprison, pr, pr_list);
 					LIST_REMOVE(pr, pr_sibling);
@@ -3996,6 +4075,7 @@ prison_deref_kill(struct prison *pr, struct prisonlist *freeprison)
 				LIST_REMOVE(rpr, pr_sibling);
 			rpr = cpr;
 			rpr->pr_state = PRISON_STATE_INVALID;
+			prison_namehash_remove(rpr);
 			prison_jid_remove(rpr);
 			TAILQ_REMOVE(&allprison, rpr, pr_list);
 			TAILQ_INSERT_TAIL(freeprison, rpr, pr_list);

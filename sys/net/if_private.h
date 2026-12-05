@@ -185,12 +185,14 @@ struct ifnet {
 	struct debugnet_methods *if_debugnet_methods;
 	struct epoch_context	if_epoch_ctx;
 
+	/* Atomic bridge admission gate for soft LRO, incl transitions. */
+	u_int if_lro_blocked;
 	/*
 	 * Spare fields to be added before branching a stable branch, so
 	 * that structure can be enhanced without changing the kernel
 	 * binary interface.
 	 */
-	int	if_ispare[4];		/* general use */
+	int	if_ispare[3];		/* general use */
 };
 
 #define IF_LLADDR(ifp)							\

@@ -128,6 +128,7 @@
 #if defined(INET) || defined(INET6)
 #include <netinet/ip_carp.h>
 #endif
+#include <machine/atomic.h>
 #include <machine/in_cksum.h>
 #include <netinet/if_ether.h>
 #include <net/bridgestp.h>
@@ -260,6 +261,7 @@ struct bridge_iflist {
 	ether_vlanid_t		bif_pvid;	/* port vlan id */
 	ifbvlan_set_t		bif_vlan_set;	/* if allowed tagged vlans */
 	uint16_t		bif_vlanproto;	/* vlan protocol */
+	bool			bif_lro_blocked; /* owns member's LRO gate/ref */
 };
 
 /*
@@ -1233,6 +1235,12 @@ bridge_delete_member_cb(struct epoch_context *ctx)
 
 	bif = __containerof(ctx, struct bridge_iflist, bif_epoch_ctx);
 
+	/* Span entries don't own an LRO or an interface ref. */
+	if (bif->bif_lro_blocked) {
+		atomic_store_rel_int(&bif->bif_ifp->if_lro_blocked, 0);
+		if_rele(bif->bif_ifp);
+	}
+
 	free(bif, M_DEVBUF);
 }
 
@@ -1502,6 +1510,41 @@ bridge_ioctl_add(struct bridge_softc *sc, void *arg)
 	bif->bif_pvid = sc->sc_defpvid;
 	if (sc->sc_flags & IFBRF_DEFQINQ)
 		bif->bif_flags |= IFBIF_QINQ;
+
+	/*
+	 * Reserve the member and prohibit soft LRO before publishing bridge
+	 * membership. Other bridges must not attach it during the grace
+	 * period or while a prev membership is awaiting its deletion 
+	 * callback.
+	 *
+	 * LRO flush and the native Eth/Vlan input path run inside NET_EPOCH;
+	 * NETESR_ETHER uses direct dispatch. Thus old-policy aggr and sync
+	 * input finish before membership becomes visible. LRO may retain
+	 * unmerged packets across epochs; tcp_lro_flush() rechecks the gate
+	 * and delivers those packets individually. Don't flush a driver's
+	 * lro_ctrl here: receive queues have their own serialization.
+	 *
+	 * BRIDGE_LOCK is an sx lock, and bridge input doesn't acquire it.
+	 */
+
+	MPASS(!in_epoch(net_epoch_preempt));
+	if (!atomic_cmpset_int(&ifs->if_lro_blocked, 0, 1)) {
+		free(bif, M_DEVBUF);
+		return (EXTERROR(EBUSY, 
+				"Interface bridge transaction in progress"));
+	}
+	if_ref(ifs);
+	bif->bif_lro_blocked = true;
+	/* Publish the bypass gate before starting the reader grace period. */
+	atomic_thread_fence_seq_cst();
+	NET_EPOCH_WAIT();
+	if ((ifs->if_flags & IFF_DYING) != 0 || ifs->if_vnet != curvnet) {
+		atomic_store_rel_int(&ifs->if_lro_blocked, 0);
+		if_rele(ifs);
+		free(bif, M_DEVBUF);
+		return (EXTERROR(ENXIO, 
+				"Interface departed during bridge attachment"));
+	}
 
 	/*
 	 * Assign the interface's MAC address to the bridge if it's the first

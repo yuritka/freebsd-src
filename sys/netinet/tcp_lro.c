@@ -57,6 +57,7 @@
 #include <net/if_types.h>
 #include <net/infiniband.h>
 #include <net/if_lagg.h>
+#include <net/if_vlan_var.h>
 
 #include <netinet/in_systm.h>
 #include <netinet/in.h>
@@ -77,6 +78,7 @@
 #include <netinet6/ip6_var.h>
 
 #include <machine/in_cksum.h>
+#include <machine/atomic.h>
 
 static MALLOC_DEFINE(M_LRO, "LRO", "LRO control structures");
 
@@ -84,6 +86,8 @@ static void	tcp_lro_rx_done(struct lro_ctrl *lc);
 static int	tcp_lro_rx_common(struct lro_ctrl *lc, struct mbuf *m,
 		    uint32_t csum, bool use_hash);
 static void	tcp_lro_flush(struct lro_ctrl *lc, struct lro_entry *le);
+static bool	tcp_lro_rx_bridged(struct ifnet *ifp, const struct mbuf *m,
+		    const struct lro_parser *outer);
 
 SYSCTL_NODE(_net_inet_tcp, OID_AUTO, lro,  CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "TCP LRO");
@@ -1120,13 +1124,69 @@ again:
 	}
 }
 
+/*
+ * LRO runs before lagg and Vlan input. A bridge can disable LRO on a Vlan
+ * member w/o disabling it on the physical receive interface. Don't aggr
+ * traffic for that member: a forwarded aggr can exceed the outgoing
+ * interface's MTU.
+ *
+ * Bridge attachment publishes if_lro_blocked before waiting for old-policy
+ * epoch readers and making membership visible. Check this gate, not just
+ * membership, so no new aggr starts during that wait. Entries that survive
+ * the wait are checked again before merging in tcp_lro_flush().
+ *
+ * Use the outer Vlan, including hardware-stripped tags. Vlan lookup and
+ * lagg port lifetime are protected by the caller's network epoch. 
+ * Don't cache the result across receive batches or interface reconfiguration.
+ */
+static bool
+tcp_lro_rx_bridged(struct ifnet *ifp, const struct mbuf *m,
+		const struct lro_parser *outer)
+{
+	const struct ether_header *eh;
+	struct lagg_port *lp;
+	struct ifnet *vif;
+
+	NET_EPOCH_ASSERT();
+	for (;;) {
+		if (atomic_load_acq_int(&ifp->if_lro_blocked) != 0 ||
+				ifp->if_bridge != NULL)
+			return (true);
+		lp = ifp->if_lagg;
+		if (lp == NULL)
+			break;
+		if (lp->lp_detaching != 0)
+			return (true);
+		ifp = lp->lp_softc->sc_ifp;
+	}
+
+	/* VID zero alone cannot distinguish untagged from priority-tagged. */
+	eh = mtod(m, const struct ether_header *);
+	if ((m->m_flags & M_VLANTAG) == 0 &&
+			eh->ether_type != htons(ETHERTYPE_VLAN))
+		return (false);
+	vif = VLAN_DEVAT(ifp, ntohs(outer->data.vlan_id));
+	return (vif != NULL &&
+			(atomic_load_acq_int(&vif->if_lro_blocked) != 0 ||
+			 vif->if_bridge != NULL));
+}
+
 static void
 tcp_lro_flush(struct lro_ctrl *lc, struct lro_entry *le)
 {
+	struct mbuf *m, *next;
 
 	/* Only optimise if there are multiple packets waiting. */
 	NET_EPOCH_ASSERT();
-	if (tcp_lro_flush_tcphpts == NULL ||
+	/* Recheck entries queued before their interface joined a bridge. */
+	if (tcp_lro_rx_bridged(lc->ifp, le->m_head, &le->outer)) {
+		for (m = le->m_head; m != NULL; m = next) {
+			next = m->m_nextpkt;
+			m->m_nextpkt = NULL;
+			lc->lro_queued++;
+			(*lc->ifp->if_input)(lc->ifp, m);
+		}
+	} else if (tcp_lro_flush_tcphpts == NULL ||
 	    tcp_lro_flush_tcphpts(lc, le) != 0) {
 		tcp_lro_condense(lc, le);
 		tcp_flush_out_entry(lc, le);
@@ -1310,6 +1370,8 @@ tcp_lro_rx_common(struct lro_ctrl *lc, struct mbuf *m, uint32_t csum, bool use_h
 	pa = tcp_lro_parser(m, &po, &pi, true);
 	if (__predict_false(pa == NULL))
 		return (TCP_LRO_NOT_SUPPORTED);
+	if (__predict_false(tcp_lro_rx_bridged(lc->ifp, m, &po)))
+		return (TCP_LRO_CANNOT);
 
 	/* We don't expect any padding. */
 	error = tcp_lro_trim_mbuf_chain(m, pa);

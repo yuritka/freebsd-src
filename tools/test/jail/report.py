@@ -9,7 +9,6 @@ import csv
 import io
 import json
 import math
-import re
 import statistics
 import sys
 import tarfile
@@ -58,16 +57,23 @@ def population_bins(rows, population):
               f"{statistics.median(values):10.3f}")
 
 
+def is_trace(filename):
+    return (filename.startswith(('jls-', 'enum-', 'lock-', 'cleanup-')) and
+            filename.endswith('.json'))
+
+
 def collection(path):
     # Read selected regular files in place. Never extract archive paths.
     wanted = lambda n: (PurePosixPath(n).name in
-                       {'run.json', 'creation.csv', 'queries.csv', 'deletion.csv', 'summary.json'}
-                       or PurePosixPath(n).name.endswith(('.txt', '.stderr')))
+                      {'run.json', 'creation.csv', 'queries.csv',
+                        'deletion.csv', 'summary.json'}
+                        or is_trace(PurePosixPath(n).name)
+                        or PurePosixPath(n).name.endswith('.stderr'))
     files = {}
     if path.is_dir():
         for p in sorted(path.rglob('*')):
             if p.is_file() and not p.is_symlink() and wanted(p.name):
-                files[p.relative_to(path).as_posix()] = p.read_text()
+                files[p.relative_to(path).as_posix()] = p.read_bytes()
     elif zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
             for entry in archive.infolist():
@@ -75,7 +81,7 @@ def collection(path):
                     key = PurePosixPath(entry.filename).as_posix()
                     if key in files:
                         raise ValueError(f"duplicate archive member: {entry.filename}")
-                    files[key] = archive.read(entry).decode('utf-8', errors='replace')
+                    files[key] = archive.read(entry)
     else:
         with tarfile.open(path) as archive:
             for entry in archive:
@@ -83,8 +89,11 @@ def collection(path):
                     key = PurePosixPath(entry.name).as_posix()
                     if key in files:
                         raise ValueError(f"duplicate archive member: {entry.name}")
-                    files[key] = archive.extractfile(entry).read().decode('utf-8', errors='replace')
-    return files
+                    files[key] = archive.extractfile(entry).read()
+    # Decode traces inside their per-file error handler.
+    return {name: body if is_trace(PurePosixPath(name).name)
+            else body.decode('utf-8', errors='replace')
+            for name, body in files.items()}
 
 
 def report_run(base, files, all_checkpoints):
@@ -165,57 +174,73 @@ def report_run(base, files, all_checkpoints):
                 print(f'    WARNING {key}: {summary[key]}')
 
 
-def report_traces(files):
+def report_trace(filename, trace):
+    metrics = {
+            'calls': 'calls', 'wall_ns': 'elapsed_ns', 'cpu_ns': 'on-CPU_ns',
+            'events': 'events', 'wait_ns': 'total_ns',
+            'sys_entries': 'entries', 'sys_returns': 'returns',
+            'sys_wall_ns': 'elapsed_ns', 'sys_cpu_ns': 'cpu_ns',
+            'sys_invalid_cpu': 'cpu_gt_elapsed_samples',
+            'kernel_calls': 'calls', 'kernel_ns': 'elapsed_ns',
+            'lock_events': 'events', 'lock_ns': 'elapsed_ns',
+    }
+    groups = defaultdict(dict)
+    for probe in trace['dtrace'].get('probes', []):
+        if probe.get('provider') == 'dtrace' and probe.get('name') == 'DROP':
+            message = probe.get('msg', 'recorded drop').strip()
+            print(f'    WARNING: DTrace drop: {message}')
+        for action in probe.get('output', []):
+            metric = metrics.get((action.get('aggregation-name') or '')
+                                 .removeprefix('@'))
+            if metric is None:
+                continue
+            for row in action.get('aggregation-data', []):
+                key = tuple(item['value'] for item in row.get('keys', []))
+                groups[key][metric] = row['count'] if 'count' in row else row['sum']
+
+    if not groups:
+        if filename.startswith('lock-'):
+            print(' No instrumented lock waits recorded; this does not measure lock hold time.')
+        else:
+            print(' WARNING: no trace samples recorded')
+    for key, group in sorted(groups.items()):
+        label = ' '.join(key[:2]) or 'jail_get'
+        if len(key) == 3:
+            label += f' mode={key[2]}'
+        for metric, value in group.items():
+            if metric.endswith('_ns'):
+                print(f"    {label} {metric.removesuffix('_ns')}: {value / 1e6:.3f} ms")
+            else:
+                print(f'    {label} {metric}: {value}')
+        if group.get('entries', 0) != group.get('returns', 0):
+            print(' WARNING: entry/return count mismatch')
+        if group.get('cpu_gt_elapsed_samples'):
+            print(' WARNING: invalid CPU samples; do not attribute CPU time')
+        if 'elapsed_ns' in group:
+            elapsed = group['elapsed_ns']
+            if group.get('on-CPU_ns', 0) > elapsed:
+                print(' WARNING: on-CPU time exceeds elapsed time')
+            count = group.get('calls', group.get('returns', 0))
+            if count and filename.startswith('cleanup-'):
+                print(f'    {label} mean elapsed: {elapsed / count / 1000:.3f} us/call')
+
+
+def report_traces(files, source):
+    failed = False
     for name, body in sorted(files.items()):
         filename = PurePosixPath(name).name
         if filename.endswith('.stderr'):
             print(f"\nDiagnostics: {name}: {'NONEMPTY' if body.strip() else 'empty'}")
             if body.strip():
                 print(body.strip())
-            continue
-        if not filename.endswith('.txt') or not filename.startswith(('jls-', 'enum-', 'lock-', 'cleanup-')):
-            continue
-        print(f'\nTrace: {name}')
-        entries, returns = {}, {}
-        for line in body.splitlines():
-            match = re.fullmatch(r'(\S+) (\S+) (entries|returns)=(\d+)', line)
-            if match:
-                exe, func, kind, count = match.groups()
-                (entries if kind == 'entries' else returns)[(exe, func)] = int(count)
-            match = re.fullmatch(r'(.+?) (elapsed_ns|cpu_ns|total_ns|calls|events|cpu_gt_elapsed_samples)=(\d+)', line)
-            if match:
-                label, metric, value = match.groups()
-                if metric.endswith('_ns'):
-                    print(f"  {label} {metric.removesuffix('_ns')}: {int(value) / 1e6:.3f} ms")
-                else:
-                    print(f'  {label} {metric}: {value}')
-                if metric == 'cpu_gt_elapsed_samples' and int(value):
-                    print('  WARNING: invalid CPU samples; do not attribute CPU time')
-        for key in sorted(entries.keys() | returns.keys()):
-            a, b = entries.get(key, 0), returns.get(key, 0)
-            print(f'  {key[0]} {key[1]}: entries={a}, returns={b}')
-            if a != b:
-                print('  WARNING: entry/return count mismatch')
-        for label, value in re.findall(r'^(.+?) elapsed_ns=(\d+)$', body, re.M):
-            calls = re.search(r'^' + re.escape(label) + r' calls=(\d+)$', body, re.M)
-            count = int(calls[1]) if calls else returns.get(tuple(label.split()), 0)
-            if count:
-                print(f'  {label} mean elapsed: {int(value) / count / 1000:.3f} us/call')
-        if filename.startswith(('jls-', 'enum-')):
-            for line in body.splitlines():
-                if line.startswith('jail_get calls:'):
-                    print('  ' + line)
-            wall = re.search(r'jail_get total elapsed ns:\s*(\d+)', body)
-            cpu = re.search(r'jail_get total on-CPU ns:\s*(\d+)', body)
-            for label, match in [('elapsed', wall), ('on-CPU', cpu)]:
-                if match:
-                    print(f'  jail_get {label}: {int(match[1]) / 1e6:.3f} ms')
-            if wall and cpu and int(cpu[1]) > int(wall[1]):
-                print('  WARNING: on-CPU time exceeds elapsed time')
-        if 'allprison waits:' in body and not re.search(r'\bevents=\d+|\b(?:sx-block|sx-spin)\b', body):
-            print('  No instrumented lock waits recorded; this does not measure lock hold time.')
-        if not body.strip():
-            print('  WARNING: empty report')
+        elif is_trace(filename):
+            print(f'\nTrace: {name}')
+            try:
+                report_trace(filename, json.loads(body.decode('utf-8')))
+            except (AttributeError, KeyError, TypeError, ValueError) as ex:
+                print(f'ERROR {source}: {name}: invalid DTrace JSON: {ex}', file=sys.stderr)
+                failed = True
+    return failed
 
 
 parser = argparse.ArgumentParser(description='Summarize jailbench directories, tar archives, or zip archives; read-only.')
@@ -228,14 +253,13 @@ for source in args.inputs:
         files = collection(source)
         bases = sorted({str(PurePosixPath(n).parent) for n in files
                         if PurePosixPath(n).name in {'run.json', 'creation.csv', 'queries.csv'}})
-        traces = any(PurePosixPath(n).name.startswith(('cleanup-', 'jls-', 'enum-', 'lock-'))
-                     and n.endswith('.txt') for n in files)
+        traces = any(is_trace(PurePosixPath(n).name) for n in files)
         if not bases and not traces:
             raise ValueError('no benchmark runs or trace reports found')
         print(f'Collection: {source}')
         for base in bases:
             report_run(base, files, args.all_checkpoints)
-        report_traces(files)
+        failed |= report_traces(files, source)
     except (OSError, ValueError, KeyError, TypeError, csv.Error, tarfile.TarError, zipfile.BadZipFile) as exc:
         print(f'ERROR {source}: {exc}', file=sys.stderr)
         failed = True

@@ -4,6 +4,7 @@ MAN=
 PYTHON?=	python3
 DTRACE?=	dtrace
 DTRACEFLAGS?=	-x nolibs
+_DTRACE_ARGS=	${DTRACEFLAGS} --libxo json
 
 .if make(smoke)
 MAX_JAILS?=	10
@@ -16,7 +17,7 @@ REPEATS?=	5
 WARMUPS?=	1
 MODES?=		jid,default
 OUTPUT?=
-PAUSE_AT?=
+TRACE_AT?=
 ALLOW_EXISTING?=	no
 RUN?=
 INPUT?=		.
@@ -39,8 +40,9 @@ _BENCH_ARGS=	--max-jails ${MAX_JAILS:Q} --list-every ${LIST_EVERY:Q} \
 .if !empty(OUTPUT)
 _BENCH_ARGS+=	--output ${OUTPUT:Q}
 .endif
-.if !empty(PAUSE_AT)
-_BENCH_ARGS+=	--pause-at ${PAUSE_AT:Q}
+.if !empty(TRACE_AT)
+_BENCH_ARGS+=	--trace-at ${TRACE_AT:Q} --trace-repeats ${TRACE_REPEATS:Q} \
+	--dtrace ${DTRACE:Q} --dtrace-flags=${_DTRACE_ARGS:Q}
 .endif
 .if ${ALLOW_EXISTING:tl} == "yes"
 _BENCH_ARGS+=	--allow-existing
@@ -52,10 +54,10 @@ _BENCH_ARGS+=	--keep-jails
 
 _CLEANUP_ARGS=	--cleanup-order ${CLEANUP_ORDER:Q} --drain-timeout ${DRAIN_TIMEOUT:Q}
 _ENUM_COMMAND=	./${PROG} enum ${TRACE_REPEATS}
-_TRACE_JLS=	${TRACE_DIR}/jls-${TRACE_LABEL}.txt
-_TRACE_ENUM=	${TRACE_DIR}/enum-${TRACE_LABEL}.txt
-_TRACE_LOCK=	${TRACE_DIR}/lock-${TRACE_LABEL}.txt
-_TRACE_CLEANUP=	${TRACE_DIR}/cleanup-${TRACE_LABEL}.txt
+_TRACE_JLS=	${TRACE_DIR}/jls-${TRACE_LABEL}.json
+_TRACE_ENUM=	${TRACE_DIR}/enum-${TRACE_LABEL}.json
+_TRACE_LOCK=	${TRACE_DIR}/lock-${TRACE_LABEL}.json
+_TRACE_CLEANUP=	${TRACE_DIR}/cleanup-${TRACE_LABEL}.json
 
 .PHONY: test benchmark smoke cleanup-run report trace trace-jls trace-enum trace-lock trace-cleanup
 
@@ -81,11 +83,12 @@ trace-cleanup:
 .else
 	${PYTHON:Q} ${_RUNNER:Q} --cleanup-run ${RUN:Q} ${_CLEANUP_ARGS} \
 	    --trace-cleanup ${_TRACE_CLEANUP:Q} --dtrace ${DTRACE:Q} \
-	    --dtrace-flags=${DTRACEFLAGS:Q}
+	    --dtrace-flags=${_DTRACE_ARGS:Q}
 .endif
 
-# Run separately from timing trials, while the population is paused.
+# Manual capture against an existing jail population
 # Recursive makes keep these tracing passes sequential even with make -j.
+# Reserve each output path because dtrace -o opens it in append mode.
 trace:
 	${MAKE} -C ${.CURDIR:Q} trace-jls
 	${MAKE} -C ${.CURDIR:Q} trace-enum
@@ -93,19 +96,22 @@ trace:
 
 trace-jls:
 	mkdir -p ${TRACE_DIR:Q}
-	${DTRACE:Q} ${DTRACEFLAGS} -q -o ${_TRACE_JLS:Q} -s ${_SYSCALL_TRACE:Q} \
+	@(set -C; : > ${_TRACE_JLS:Q})
+	${DTRACE:Q} ${_DTRACE_ARGS} -q -o ${_TRACE_JLS:Q} -s ${_SYSCALL_TRACE:Q} \
 	    -c '/usr/sbin/jls -n jid' > /dev/null
 	@echo "DTrace report:" ${_TRACE_JLS:Q}
 
 trace-enum: ${PROG}
 	mkdir -p ${TRACE_DIR:Q}
-	${DTRACE:Q} ${DTRACEFLAGS} -q -o ${_TRACE_ENUM:Q} -s ${_SYSCALL_TRACE:Q} \
+	@(set -C; : > ${_TRACE_ENUM:Q})
+	${DTRACE:Q} ${_DTRACE_ARGS} -q -o ${_TRACE_ENUM:Q} -s ${_SYSCALL_TRACE:Q} \
 	    -c ${_ENUM_COMMAND:Q} > /dev/null
 	@echo "DTrace report:" ${_TRACE_ENUM:Q}
 
 trace-lock: ${PROG}
 	mkdir -p ${TRACE_DIR:Q}
-	${DTRACE:Q} ${DTRACEFLAGS} -q -o ${_TRACE_LOCK:Q} -s ${_LOCK_TRACE:Q} \
+	@(set -C; : > ${_TRACE_LOCK:Q})
+	${DTRACE:Q} ${_DTRACE_ARGS} -q -o ${_TRACE_LOCK:Q} -s ${_LOCK_TRACE:Q} \
 	    -c ${_ENUM_COMMAND:Q} > /dev/null
 	@echo "DTrace report:" ${_TRACE_LOCK:Q}
 

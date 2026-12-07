@@ -219,6 +219,54 @@ def positive(value):
     return n
 
 
+def trace_checkpoint(run, population, args):
+    trace_dir = run / "traces"
+    trace_dir.mkdir(exist_ok=True)
+    scripts = Path(__file__).resolve().parent
+    enum = [str(args.probe), "enum", str(args.trace_repeats)]
+    captures = [
+            ("jls", "jls.d", ["/usr/sbin/jls", "-n", "jid"]),
+            ("enum", "jls.d", enum),
+            ("lock", "allprison_wait.d", enum),
+    ]
+    print(f"Collecting DTrace diagnostics at {population} created jails: {trace_dir}",
+          flush=True)
+    # DTrace does not propagate the -c command's status. Record its wait status.
+    target_exit = """proc:::exit /pid == $target/ {
+        trace(((curthread->td_proc->p_xexit & 0xff) << 8) |
+            curthread->td_proc->p_xsig);
+    }"""
+    # DTrace splits -c on whitespace. The wrapper exec preserves the target PID.
+    with tempfile.TemporaryDirectory(prefix="jid-query-trace-", dir="/tmp") as directory:
+        wrapper = Path(directory) / "trace.sh"
+        for kind, script, target in captures:
+            wrapper.write_text("#!/bin/sh\nexec " + shlex.join(target) + "\n")
+            wrapper.chmod(0o700)
+            report = trace_dir / f"{kind}-{population}.json"
+            partial = report.with_suffix(".json.partial")
+            diagnostics = report.with_suffix(".json.stderr")
+            argv = [args.dtrace] + shlex.split(args.dtrace_flags) + [
+                    "-q", "-o", str(partial), "-s", str(scripts / script),
+                    "-n", target_exit, "-c", str(wrapper)]
+            with diagnostics.open("x") as stream:
+                result = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=stream)
+            if result.returncode:
+                raise RuntimeError(f"DTrace exited {result.returncode}; see {diagnostics}")
+            try:
+                trace = json.loads(partial.read_text())
+                exits = [probe for probe in trace["dtrace"].get("probes", [])
+                         if probe.get("provider") == "proc" and probe.get("name") == "exit"]
+                if len(exits) != 1:
+                    raise ValueError("expected one target exit record")
+                record, = exits[0]["output"]
+                status = os.waitstatus_to_exitcode(record["value"])
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as ex:
+                raise RuntimeError(f"Invalid DTrace output in {partial}; see {diagnostics}: {ex}") from ex
+            if status:
+                raise RuntimeError(f"Traced command returned {status}; see {diagnostics}")
+            partial.rename(report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-jails", type=positive, default=10000)
@@ -229,8 +277,10 @@ def main():
     parser.add_argument("--modes", default="jid,default",
                         help="comma-separated jls modes: jid,default,all")
     parser.add_argument("--probe", type=Path, help="compiled jail_get_bench executable")
-    parser.add_argument("--pause-at", default="",
-                        help="comma-separated counts to pause at for external tracing")
+    parser.add_argument("--trace-at", default="",
+                        help="comma-separated populations to trace after timing samples")
+    parser.add_argument("--trace-repeats", type=positive, default=20,
+                        help="enumeration repeats for each DTrace capture")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--allow-existing", action="store_true")
     parser.add_argument("--keep-jails", action="store_true",
@@ -240,7 +290,7 @@ def main():
                         help="seconds to observe final release; 0 makes one observation")
     parser.add_argument("--trace-cleanup", type=Path, help="trace cleanup into this report")
     parser.add_argument("--dtrace", default="dtrace")
-    parser.add_argument("--dtrace-flags", default="-x nolibs")
+    parser.add_argument("--dtrace-flags", default="--libxo json -x nolibs")
     parser.add_argument("--cleanup-run", type=Path,
                         help="remove names journaled in a previous run directory")
     args = parser.parse_args()
@@ -255,6 +305,8 @@ def main():
         parser.error("--drain-timeout must be finite and nonnegative")
     if args.trace_cleanup and not args.cleanup_run:
         parser.error("--trace-cleanup requires --cleanup-run")
+    if args.trace_at and args.cleanup_run:
+        parser.error("--trace-at requires a new benchmark run")
     if args.cleanup_run:
         if args.trace_cleanup:
             return trace_cleanup(args.cleanup_run, args)
@@ -265,11 +317,16 @@ def main():
         return int(cleanup_failed(summary))
     modes = args.modes.split(",")
     try:
-        pauses = {positive(n) for n in args.pause_at.split(",") if n}
-    except (ValueError, argparse.ArgumentTypeError):
-        parser.error("invalid --pause-at counts")
-    if any(n > args.max_jails for n in pauses):
-        parser.error("--pause-at counts must not exceed --max-jails")
+        trace_points = {int(n) for n in args.trace_at.split(",")} if args.trace_at else set()
+    except ValueError:
+        parser.error("invalid --trace-at counts")
+    if any(not 0 <= n <= args.max_jails for n in trace_points):
+        parser.error("--trace-at counts must be between 0 and --max-jails")
+    if trace_points:
+        if not args.probe:
+            parser.error("--trace-at requires --probe")
+        if shutil.which(args.dtrace) is None:
+            parser.error(f"missing command: {args.dtrace}")
     if args.warmups < 0 or any(m not in ("jid", "default", "all") for m in modes):
         parser.error("invalid warmups or modes")
     if args.probe:
@@ -331,7 +388,12 @@ def main():
                                                   row["syscalls"], row["elapsed_ns"]])
                 print(f"Sampled {n} created jails ({total} live visible)", flush=True)
 
-            sample(0)
+            def checkpoint(n):
+                sample(n)
+                if n in trace_points:
+                    trace_checkpoint(run, n, args)
+
+            checkpoint(0)
             for n in range(1, args.max_jails + 1):
                 name = f"{prefix}_{n:05d}"
                 # Journal BEFORE spawning: cleanup covers interrupted creation.
@@ -341,10 +403,9 @@ def main():
                 elapsed = time.perf_counter_ns() - start
                 jid = int(out.stdout.strip())
                 creation.writerow([n, len(existing_live) + n, name, jid, elapsed])
-                if n == 1 or n % args.list_every == 0 or n == args.max_jails or n in pauses:
-                    sample(n)
-                if n in pauses:
-                    input(f"Paused at {n} jails. Trace from another terminal; press Enter to continue: ")
+                if (n == 1 or n % args.list_every == 0 or n == args.max_jails or
+                        n in trace_points):
+                    checkpoint(n)
             info["status"] = "complete"
     except (Exception, KeyboardInterrupt) as exc:
         result = 1

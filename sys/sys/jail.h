@@ -275,6 +275,7 @@ typedef enum {
  */
 struct prison {
 	TAILQ_ENTRY(prison) pr_list;			/* (a) all prisons */
+	RB_ENTRY(prison) pr_jidlink;			/* (a) JID index */
 	int		 pr_id;				/* (c) prison id */
 	volatile u_int	 pr_ref;			/* (r) refcount */
 	volatile u_int	 pr_uref;			/* (r) user (alive) refcount */
@@ -312,7 +313,6 @@ struct prison {
 	char		 pr_domainname[MAXHOSTNAMELEN];	/* (p) jail domainname */
 	char		 pr_hostuuid[HOSTUUIDLEN];	/* (p) jail hostuuid */
 	char		 pr_osrelease[OSRELEASELEN];	/* (c) kern.osrelease value */
-	RB_ENTRY(prison) pr_jidlink;			/* (a) JID index */
 };
 
 struct prison_racct {

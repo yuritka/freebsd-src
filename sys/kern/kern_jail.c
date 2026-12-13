@@ -50,6 +50,7 @@
 #include <sys/event.h>
 #include <sys/taskqueue.h>
 #include <sys/fcntl.h>
+#include <sys/hash.h>
 #include <sys/jail.h>
 #include <sys/jaildesc.h>
 #include <sys/linker.h>
@@ -69,7 +70,6 @@
 #include <sys/sysctl.h>
 #include <sys/uuid.h>
 #include <sys/vnode.h>
-#include <sys/hash.h>
 
 #include <net/if.h>
 #include <net/vnet.h>
@@ -161,15 +161,15 @@ int	lastdeadid = 0;
 static int prison_jid_cmp(const struct prison *a, const struct prison *b);
 static void prison_jid_insert(struct prison *pr);
 static void prison_jid_remove(struct prison *pr);
-static struct prison * prison_lookup(int prid);
-static struct prison * prison_lookup_gt(int prid);
-static struct prison * prison_lookup_name(struct prison *root,
+static struct prison *prison_lookup(int prid);
+static struct prison *prison_lookup_gt(int prid);
+static struct prison *prison_lookup_name(struct prison *root,
 		const char *name, u_int flags);
 static void prison_namehash_insert(struct prison *pr);
 static void prison_namehash_remove(struct prison *pr);
 
 RB_GENERATE_STATIC(prison_jid_tree, prison, pr_jidlink, prison_jid_cmp);
-static LIST_HEAD(prison_namehead, prison) *prison_namehash;
+static LIST_HEAD(prison_namehead, prison) * prison_namehash;
 static size_t prison_namehash_mask;
 
 static int get_next_prid(struct prison **insprp);
@@ -391,13 +391,6 @@ prison0_init(void)
 	uint8_t *file, *data;
 	size_t size;
 	char buf[sizeof(prison0.pr_hostuuid)];
-	struct hashalloc_args ha = {
-		.size = PR_NAME_HASH_SIZE,
-		.mtype = M_PRISON,
-		.mflags = M_WAITOK,
-		.lock = HASH_LOCK_NONE, /* use allprison_lock */
-		.head = HASH_HEAD_LIST,
-	};
 #ifdef MAC
 	int error __diagused;
 #endif
@@ -412,9 +405,6 @@ prison0_init(void)
 	prison0.pr_cpuset = cpuset_ref(thread0.td_cpuset);
 	prison0.pr_osreldate = osreldate;
 	strlcpy(prison0.pr_osrelease, osrelease, sizeof(prison0.pr_osrelease));
-
-	prison_namehash = hashalloc(&ha);
-	prison_namehash_mask = ha.size - 1;
 
 	/* If we have a preloaded hostuuid, use it. */
 	file = preload_search_by_type(PRISON0_HOSTUUID_MODULE);
@@ -2300,7 +2290,7 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 		if (host != NULL)
 			strlcpy(pr->pr_hostname, host, sizeof(pr->pr_hostname));
 		if (domain != NULL)
-			strlcpy(pr->pr_domainname, domain, 
+			strlcpy(pr->pr_domainname, domain,
 			    sizeof(pr->pr_domainname));
 		if (uuid != NULL)
 			strlcpy(pr->pr_hostuuid, uuid, sizeof(pr->pr_hostuuid));
@@ -2315,7 +2305,7 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 					    pr->pr_hostname,
 					    sizeof(tpr->pr_hostname));
 				if (domain != NULL)
-					strlcpy(tpr->pr_domainname, 
+					strlcpy(tpr->pr_domainname,
 					    pr->pr_domainname,
 					    sizeof(tpr->pr_domainname));
 				if (uuid != NULL)
@@ -2609,7 +2599,7 @@ get_next_prid(struct prison **insprp)
 						 * The entire legal range
 						 * has been traversed
 						 */
-						return 0;
+						return (0);
 					}
 					/* Try again from the start. */
 					jid = 1;
@@ -2659,7 +2649,7 @@ get_next_deadid(struct prison **dinsprp)
 					 * The entire legal range
 					 * has been traversed
 					 */
-					return 0;
+					return (0);
 				}
 				/* Try again from the end. */
 				deadid = JAIL_MAX;
@@ -3493,11 +3483,29 @@ prison_find_child(struct prison *mypr, int prid)
 }
 
 static void
+prison_namehash_init(void)
+{
+	struct hashalloc_args ha = {
+		.size = PR_NAME_HASH_SIZE,
+		.mtype = M_PRISON,
+		.mflags = M_WAITOK,
+		.lock = HASH_LOCK_NONE, /* use allprison_lock */
+		.head = HASH_HEAD_LIST,
+	};
+
+	if (prison_namehash == NULL) {
+		prison_namehash = hashalloc(&ha);
+		prison_namehash_mask = ha.size - 1;
+	}
+}
+
+static void
 prison_namehash_insert(struct prison *pr)
 {
 	uint32_t bucket;
 
 	sx_assert(&allprison_lock, SA_XLOCKED);
+	prison_namehash_init();
 	bucket = jenkins_hash(pr->pr_name, strlen(pr->pr_name), 0) &
 			prison_namehash_mask;
 	LIST_INSERT_HEAD(&prison_namehash[bucket], pr, pr_namehash);
@@ -3508,13 +3516,14 @@ prison_namehash_remove(struct prison *pr)
 {
 	sx_assert(&allprison_lock, SA_XLOCKED);
 	if (pr->pr_namehash.le_prev != NULL) {
+		prison_namehash_init();
 		LIST_REMOVE(pr, pr_namehash);
 		pr->pr_namehash.le_prev = NULL;
 		pr->pr_namehash.le_next = NULL;
 	}
 }
 
-/* prison lookup by fullname with flags: fallback to dying and/or looking it */
+/* prison lookup by fullname with flags: fallback to dying and/or locking it */
 static struct prison *
 prison_lookup_name(struct prison *root, const char *name, u_int flags)
 {
@@ -3525,6 +3534,7 @@ prison_lookup_name(struct prison *root, const char *name, u_int flags)
 
 	sx_assert(&allprison_lock, SX_LOCKED);
 
+	prison_namehash_init();
 	if (root == &prison0)
 		len = strlcpy(fullname, name, sizeof(fullname));
 	else
@@ -3568,7 +3578,9 @@ prison_lookup_name(struct prison *root, const char *name, u_int flags)
 struct prison *
 prison_find_name(struct prison *mypr, const char *name)
 {
-	return prison_lookup_name(mypr, name, PR_LOOKUP_ALLOW_DYING | PR_LOOKUP_LOCK);
+	return (prison_lookup_name(mypr, name,
+				PR_LOOKUP_ALLOW_DYING | PR_LOOKUP_LOCK)
+	       );
 }
 
 /*

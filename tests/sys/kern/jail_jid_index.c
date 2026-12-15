@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 
 #include <atf-c.h>
+#include <err.h>
 #include <errno.h>
 #include <jail.h>
 #include <stdio.h>
@@ -472,7 +473,6 @@ cleanup_journal(void)
 
 	fp = fopen(TEST_JID_FILE, "r");
 	if (fp != NULL) {
-		ATF_REQUIRE(fp != NULL);
 		if (fseek(fp, 0, SEEK_END) != 0)
 			goto io_error;
 		offset = ftell(fp);
@@ -486,8 +486,7 @@ cleanup_journal(void)
 				goto io_error;
 			if (jid > -1 && jail_remove(jid) != 0 &&
 			    errno != ENOENT) {
-				ATF_CHECK_MSG(0, "jail_remove(%d): %s", jid,
-				    strerror(errno));
+				warn("jail_remove(%d): %s", jid, strerror(errno));
 				failed = 1;
 			}
 		}
@@ -497,8 +496,7 @@ cleanup_journal(void)
 		return;
 
 	io_error:
-		ATF_CHECK_MSG(0, "Unable to read jid tracker - %s",
-		    TEST_JID_FILE);
+		warnx("Unable to read jid tracker - %s",TEST_JID_FILE);
 		fclose(fp);
 	}
 }
@@ -662,6 +660,72 @@ ATF_TC_CLEANUP(subtree_removal, tc)
 	cleanup_journal();
 }
 
+ATF_TC_WITH_CLEANUP(parent_renamed);
+ATF_TC_HEAD(parent_renamed, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Parent rename test to verify children could be found again");
+	atf_tc_set_md_var(tc, "require.user", "root");
+}
+ATF_TC_BODY(parent_renamed, tc)
+{
+	struct jail_fixture fixture;
+	char jid_buf[16];
+	int ret;
+
+	setup_jails(&fixture);
+	ATF_REQUIRE(jail_getid(JAIL_PREFIX) == fixture.parent);
+	ATF_REQUIRE(jail_getid(JAIL_NAME(".a")) == fixture.a);
+	ATF_REQUIRE(jail_getid(JAIL_NAME(".b")) == fixture.b);
+	snprintf(jid_buf, sizeof(jid_buf), "%d", fixture.parent);
+	ret = jail_setv(JAIL_UPDATE,
+			"jid", jid_buf,
+			"name", JAIL_NAME("_new"),
+			NULL);
+	ATF_REQUIRE(ret == fixture.parent);
+	ATF_REQUIRE(jail_getid(JAIL_NAME("_new")) == fixture.parent);
+	ATF_REQUIRE(jail_getid(JAIL_NAME("_new.a")) == fixture.a);
+	ATF_REQUIRE(jail_getid(JAIL_NAME("_new.b")) == fixture.b);
+}
+ATF_TC_CLEANUP(parent_renamed, tc)
+{
+	cleanup_journal();
+}
+
+ATF_TC_WITH_CLEANUP(dying_name_reuse);
+ATF_TC_HEAD(dying_name_reuse, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Reuse name of the dying jail");
+	atf_tc_set_md_var(tc, "require.user", "root");
+}
+ATF_TC_BODY(dying_name_reuse, tc)
+{
+	struct jail_fixture fixture;
+	int samename_jid, held_fd;
+	char jail_name[MAXHOSTNAMELEN];
+
+	setup_jails(&fixture);
+	held_fd = held_socket(fixture.parent);
+	ATF_REQUIRE_MSG(held_fd != -1,
+	    "Unable to hold socket, dying jail won't be reproduced");
+	purge_jail(fixture.parent);
+	ATF_REQUIRE(get_jail_by_jid(fixture.parent, JAIL_DYING, jail_name) != -1 &&
+	    strcmp(JAIL_PREFIX, jail_name) == 0);
+	ATF_REQUIRE(ABSENT_JAIL_BY_JID_0(fixture.parent));
+	ATF_REQUIRE(
+	    create_jail(fixture.base+5, JAIL_PREFIX, 0, 0) != -1);
+	samename_jid = jail_getid(JAIL_PREFIX);
+	ATF_REQUIRE(samename_jid != fixture.parent);
+	ATF_REQUIRE(jail_getid(JAIL_PREFIX) == samename_jid);
+	ATF_REQUIRE(close(held_fd) == 0);
+	ATF_REQUIRE(wait_absent(fixture.parent) == 0);
+}
+ATF_TC_CLEANUP(dying_name_reuse, tc)
+{
+	cleanup_journal();
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, lookup_enumeration);
@@ -669,5 +733,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, enumeration_after_removal);
 	ATF_TP_ADD_TC(tp, dying_jid_reuse);
 	ATF_TP_ADD_TC(tp, subtree_removal);
+	ATF_TP_ADD_TC(tp, parent_renamed);
+	ATF_TP_ADD_TC(tp, dying_name_reuse);
 	return (atf_no_error());
 }

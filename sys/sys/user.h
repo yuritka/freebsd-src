@@ -251,6 +251,8 @@ struct user {
  * array of another process.
  */
 #define	KF_ATTR_VALID	0x0001
+#define KF_CRED_JID_SUPPORTED	0x0002
+#define KF_CRED_JID_VALID	0x0004
 
 #define	KF_TYPE_NONE	0
 #define	KF_TYPE_VNODE	1
@@ -495,7 +497,7 @@ struct kinfo_file {
 	};
 	uint16_t	kf_status;		/* Status flags. */
 	uint16_t	kf_pad1;		/* Round to 32 bit alignment. */
-	int		_kf_ispare0;		/* Space for more stuff. */
+	int		kf_cred_jid;		/* Prison ID of file credential. */
 	cap_rights_t	kf_cap_rights;		/* Capability rights. */
 	uint64_t	_kf_cap_spare;		/* Space for future cap_rights_t. */
 	/* Truncated before copyout in sysctl */

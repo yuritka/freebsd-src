@@ -23,7 +23,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd July 16, 2025
+.Dd December 20, 2026
 .Dt PROCSTAT 1
 .Os
 .Sh NAME
@@ -187,6 +187,19 @@ Display file descriptor information for the process.
 If the
 .Fl C
 subcommand flag is used then additional capability information is printed.
+.Pp
+For the
+.Cm files
+and
+.Cm fds
+subcommands,
+.Fl -cred-jid Ar jid
+selects files whose credentials reference the specified jail ID,
+regardless of the holding process's jail membership.
+A jail ID of 0 selects the host prison.
+This option requires credential jail information from the kernel or
+process core file and is not supported with
+.Fl M .
 .It Ar kqueue(s) Op Fl v
 Display the events registered in the process kqueues.
 The filter name, filter-specific identifier, flags, filter-specific flags,
@@ -348,6 +361,10 @@ By default, the following information will be printed:
 process ID
 .It COMM
 command
+.It CRED_JID
+file credential's jail ID, or
+.Dq -
+if unavailable
 .It FD
 file descriptor number or cwd/root/jail/altr
 .It T
@@ -824,15 +841,20 @@ $ procstat binary $$
 Same as above but showing information about open file descriptors:
 .Bd -literal -offset indent
 $ procstat files $$
-  PID COMM                FD T V FLAGS    REF  OFFSET PRO NAME
-46620 bash              text v r r-------   -       - -   /usr/local/bin/bash
-46620 bash              ctty v c rw------   -       - -   /dev/pts/12
-46620 bash               cwd v d r-------   -       - -   /tmp
-46620 bash              root v d r-------   -       - -   /
-46620 bash                 0 v c rw------   7  372071 -   /dev/pts/12
-46620 bash                 1 v c rw------   7  372071 -   /dev/pts/12
-46620 bash                 2 v c rw------   7  372071 -   /dev/pts/12
-46620 bash               255 v c rw------   7  372071 -   /dev/pts/12
+  PID COMM             CRED_JID    FD T V FLAGS    REF  OFFSET PRO NAME
+46620 bash                    -  text v r r-------   -       - -   /usr/local/bin/bash
+46620 bash                    -  ctty v c rw------   -       - -   /dev/pts/12
+46620 bash                    -   cwd v d r-------   -       - -   /tmp
+46620 bash                    -  root v d r-------   -       - -   /
+46620 bash                    0     0 v c rw------   7  372071 -   /dev/pts/12
+46620 bash                    0     1 v c rw------   7  372071 -   /dev/pts/12
+46620 bash                    0     2 v c rw------   7  372071 -   /dev/pts/12
+46620 bash                    0   255 v c rw------   7  372071 -   /dev/pts/12
+.Ed
+.Pp
+Show files whose credentials reference jail ID 57:
+.Bd -literal -offset indent
+$ procstat -a files --cred-jid 57
 .Ed
 .Pp
 Show the arguments used to launch

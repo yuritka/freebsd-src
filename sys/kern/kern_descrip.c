@@ -4954,6 +4954,11 @@ export_file_to_kinfo(struct file *fp, int fd, cap_rights_t *rightsp,
 	kif->kf_ref_count = refcount_load(&fp->f_count);
 	kif->kf_offset = foffset_get(fp);
 
+	kif->kf_status |= KF_CRED_JID_SUPPORTED;
+	if (fp->f_cred != NULL && fp->f_cred->cr_prison != NULL) {
+		kif->kf_cred_jid = fp->f_cred->cr_prison->pr_id;
+		kif->kf_status |= KF_CRED_JID_VALID;
+	}
 	/*
 	 * This may drop the filedesc lock, so the 'fp' cannot be
 	 * accessed after this call.

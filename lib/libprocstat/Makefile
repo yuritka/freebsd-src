@@ -30,6 +30,7 @@ MLINKS+=libprocstat.3 procstat_close.3 \
 		libprocstat.3 procstat_freekstack.3 \
 		libprocstat.3 procstat_freeprocs.3 \
 		libprocstat.3 procstat_freevmmap.3 \
+		libprocstat.3 procstat_get_file_cred_jid.3 \
 		libprocstat.3 procstat_get_pipe_info.3 \
 		libprocstat.3 procstat_get_pts_info.3 \
 		libprocstat.3 procstat_get_sem_info.3 \

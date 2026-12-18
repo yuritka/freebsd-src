@@ -33,6 +33,7 @@
 #include <sys/user.h>
 
 #include <err.h>
+#include <getopt.h>
 #include <libprocstat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,7 @@ struct procstat_cmd {
 };
 
 int procstat_opts = 0;
+int procstat_cred_jid = -1;
 
 static void cmdopt_none(int argc, char * const argv[]);
 static void cmdopt_verbose(int argc, char * const argv[]);
@@ -100,10 +102,10 @@ static const struct procstat_cmd cmd_table[] = {
 	    PS_CMP_PLURAL | PS_CMP_SUBSTR },
 	{ "environment", "environment", NULL, &procstat_env, &cmdopt_none,
 	    PS_CMP_SUBSTR },
-	{ "fd", "files", "[-C]", &procstat_files, &cmdopt_files,
-	    PS_CMP_PLURAL },
-	{ "file", "files", "[-C]", &procstat_files, &cmdopt_files,
-	    PS_CMP_PLURAL },
+	{ "fd", "files", "[-C] [--cred-jid jid]", &procstat_files,
+	    &cmdopt_files, PS_CMP_PLURAL },
+	{ "file", "files", "[-C] [--cred-jid jid]", &procstat_files,
+	    &cmdopt_files, PS_CMP_PLURAL },
 	{ "kqueue", "kqueues", NULL, &procstat_kqueues, &cmdopt_kqueue,
 	    PS_CMP_PLURAL },
 	{ "kstack", "kstack", "[-v]", &procstat_kstack, &cmdopt_verbose,
@@ -613,10 +615,33 @@ cmdopt_rusage(int argc, char * const argv[])
 void
 cmdopt_files(int argc, char * const argv[])
 {
-	int ch;
+	int ch, i, jid;
+	const char *errstr;
+	static const struct option longopts[] = {
+		{"cred-jid",	required_argument,	NULL,	'c' },
+		{NULL,	0,	NULL,	0}
+	};
 
-	while ((ch = getopt(argc, argv, "C")) != -1) {
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--") == 0)
+			break;
+		if (strncmp(argv[i], "--", 2) != 0)
+			continue;
+		if (strcmp(argv[i], "--cred-jid") != 0 &&
+		    strncmp(argv[i], "--cred-jid=",
+			    sizeof("--cred-jid=") - 1) != 0)
+			errx(1, "unknown option: %s", argv[i]);
+	}
+
+	while ((ch = getopt_long(argc, argv, "C", longopts, NULL)) != -1) {
 		switch (ch) {
+		case 'c':
+			jid = strtonum(optarg, 0, INT_MAX, &errstr);
+			if (errstr != NULL)
+				xo_errx(1, "invalid credential jail ID '%s': %s",
+						optarg, errstr);
+			procstat_cred_jid = jid;
+			break;
 		case 'C':
 			procstat_opts |= PS_OPT_CAPABILITIES;
 			break;

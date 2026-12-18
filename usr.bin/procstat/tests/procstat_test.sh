@@ -124,10 +124,10 @@ file_descriptor_body()
 {
 	start_program my arguments
 
-	line_format="$SP*%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP%s$SP*"
-	header_re=$(printf "$line_format" "PID" "COMM" "FD" "T" "V" "FLAGS" "REF" "OFFSET" "PRO" "NAME")
+	line_format="$SP*%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP+%s$SP%s$SP*"
+	header_re=$(printf "$line_format" "PID" "COMM" "CRED_JID" "FD" "T" "V" "FLAGS" "REF" "OFFSET" "PRO" "NAME")
 	# XXX: write a more sensible feature test
-	line_re=$(printf "$line_format" $PROG_PID $PROG_COMM ".+" ".+" ".+" ".+" ".+" ".+" ".+" ".+")
+	line_re=$(printf "$line_format" $PROG_PID $PROG_COMM ".+" ".+" ".+" ".+" ".+" ".+" ".+" ".+" ".+")
 
 	atf_check -o save:procstat.out procstat files $PROG_PID
 	atf_check -o match:"$header_re" head -n 1 procstat.out

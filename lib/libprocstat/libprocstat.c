@@ -360,6 +360,42 @@ procstat_getfiles(struct procstat *procstat, struct kinfo_proc *kp, int mmapped)
 	}
 }
 
+int
+procstat_get_file_cred_jid(struct procstat *procstat,
+    struct filestat *fst, int *jid)
+{
+	const struct kinfo_file *kif;
+
+	switch (procstat->type) {
+	case PROCSTAT_SYSCTL:
+	case PROCSTAT_CORE:
+		break;
+	case PROCSTAT_KVM:
+		return (EOPNOTSUPP);
+	default:
+		return (EINVAL);
+	}
+
+	/*
+	 * Exclude synthetic references and mmap entries:
+	 * their fs_typedep isn't necessarily a kinfo_file.
+	 */
+	if (fst->fs_fd < 0 ||
+	    (fst->fs_uflags & PS_FST_UFLAG_MMAP) != 0)
+		return (ENOENT);
+
+	kif = fst->fs_typedep;
+	if (kif == NULL)
+		return (ENOENT);
+	if ((kif->kf_status & KF_CRED_JID_SUPPORTED) == 0)
+		return (EOPNOTSUPP);
+	if ((kif->kf_status & KF_CRED_JID_VALID) == 0)
+		return (ENOENT);
+
+	*jid = kif->kf_cred_jid;
+	return (0);
+}
+
 void
 procstat_freefiles(struct procstat *procstat, struct filestat_list *head)
 {

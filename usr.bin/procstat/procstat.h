@@ -50,6 +50,7 @@ enum {
 	    PS_OPT_PERTHREAD | PS_OPT_VERBOSE)
 
 extern int	procstat_opts;
+extern int	procstat_cred_jid;
 
 struct kinfo_proc;
 void	kinfo_proc_sort(struct kinfo_proc *kipp, int count);

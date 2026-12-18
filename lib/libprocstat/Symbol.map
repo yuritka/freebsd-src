@@ -55,3 +55,7 @@ FBSD_1.8 {
 	 procstat_freekqinfo;
 	 procstat_freerlimitusage;
 };
+
+FBSD_1.9 {
+	procstat_get_file_cred_jid;
+};

@@ -300,7 +300,7 @@ procstat_files(struct procstat *procstat, struct kinfo_proc *kipp)
 	const char *str;
 	struct vnstat vn;
 	u_int capwidth, width;
-	int error;
+	int cred_error, cred_jid, error;
 	char src_addr[PATH_MAX];
 	char dst_addr[PATH_MAX];
 
@@ -312,9 +312,34 @@ procstat_files(struct procstat *procstat, struct kinfo_proc *kipp)
 	 */
 	capwidth = 0;
 	head = procstat_getfiles(procstat, kipp, 0);
+	if (head != NULL && procstat_cred_jid != -1) {
+		STAILQ_FOREACH(fst, head, next) {
+			/* Synthetic entries don't carry file cred. */
+			if (fst->fs_fd < 0)
+				continue;
+
+			error = procstat_get_file_cred_jid(procstat, fst,
+					&cred_jid);
+			if (error == EOPNOTSUPP)
+				xo_errx(1, "file credential jail filtering "
+				   "is unsupported by this kernel or backend");
+			if (error != 0 && error != ENOENT)
+				xo_errx(1, "cannot obtain file credential jail "
+						"information: %s",
+						strerror(error));
+		}
+	}
 	if (head != NULL &&
 	    (procstat_opts & PS_OPT_CAPABILITIES) != 0) {
 		STAILQ_FOREACH(fst, head, next) {
+			if (procstat_cred_jid != -1) {
+				error = procstat_get_file_cred_jid(procstat,
+						fst, &cred_jid);
+				if (error != 0 ||
+					cred_jid != procstat_cred_jid)
+					continue;
+			}
+
 			width = width_capability(&fst->fs_cap_rights);
 			if (width > capwidth)
 				capwidth = width;
@@ -325,14 +350,16 @@ procstat_files(struct procstat *procstat, struct kinfo_proc *kipp)
 
 	if ((procstat_opts & PS_OPT_NOHEADER) == 0) {
 		if ((procstat_opts & PS_OPT_CAPABILITIES) != 0)
-			xo_emit("{T:/%5s %-16s %5s %1s %-8s %-*s "
-			    "%-3s %-12s}\n", "PID", "COMM", "FD", "T",
-			    "FLAGS", capwidth, "CAPABILITIES", "PRO",
-			    "NAME");
+			xo_emit("{T:/%5s %-16s %8s %5s %1s %-8s %-*s "
+			    "%-3s %-12s}\n",
+			    "PID", "COMM", "CRED_JID", "FD", "T",
+			    "FLAGS", capwidth, "CAPABILITIES",
+			    "PRO", "NAME");
 		else
-			xo_emit("{T:/%5s %-16s %5s %1s %1s %-8s "
-			    "%3s %7s %-3s %-12s}\n", "PID", "COMM", "FD", "T",
-			    "V", "FLAGS", "REF", "OFFSET", "PRO", "NAME");
+			xo_emit("{T:/%5s %-16s %8s %5s %1s %1s %-8s "
+			    "%3s %7s %-3s %-12s}\n",
+			    "PID", "COMM", "CRED_JID", "FD", "T", "V",
+			    "FLAGS", "REF", "OFFSET", "PRO", "NAME");
 	}
 
 	if (head == NULL)
@@ -341,9 +368,22 @@ procstat_files(struct procstat *procstat, struct kinfo_proc *kipp)
 	xo_emit("{e:command/%-16s/%s}", kipp->ki_comm);
 	xo_open_list("files");
 	STAILQ_FOREACH(fst, head, next) {
+		cred_error = procstat_get_file_cred_jid(procstat, fst,
+				&cred_jid);
+
+		if (procstat_cred_jid != -1 &&
+		    (cred_error != 0 || cred_jid != procstat_cred_jid))
+			continue;
+
 		xo_open_instance("files");
 		xo_emit("{dk:process_id/%5d/%d} ", kipp->ki_pid);
 		xo_emit("{d:command/%-16s/%s} ", kipp->ki_comm);
+
+		if (cred_error == 0)
+			xo_emit("{:credential_jid/%8d} ", cred_jid);
+		else
+			xo_emit("{P:/%8s} ", "-");
+
 		if (fst->fs_uflags & PS_FST_UFLAG_CTTY)
 			xo_emit("{P: }{:fd/%s} ", "ctty");
 		else if (fst->fs_uflags & PS_FST_UFLAG_CDIR)

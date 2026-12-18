@@ -221,6 +221,8 @@ void	procstat_freevmmap(struct procstat *procstat,
 struct advlock_list	*procstat_getadvlock(struct procstat *procstat);
 struct filestat_list	*procstat_getfiles(struct procstat *procstat,
     struct kinfo_proc *kp, int mmapped);
+int	procstat_get_file_cred_jid(struct procstat *procstat,
+    struct filestat *fst, int *jid);
 struct kinfo_proc	*procstat_getprocs(struct procstat *procstat,
     int what, int arg, unsigned int *count);
 struct kinfo_knote	*procstat_get_kqueue_info(struct procstat *procstat,

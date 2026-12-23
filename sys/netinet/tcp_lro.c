@@ -1454,7 +1454,7 @@ tcp_lro_rx_common(struct lro_ctrl *lc, struct mbuf *m, uint32_t csum, bool use_h
 	 * Existing entries retain their decision, incl. across transitions.
 	 */
 	le->bypass = __predict_false(
-		atomic_load_acq_int(&V_if_bridge_count) != 0) &&
+		atomic_load_acq_int(&if_bridge_count) != 0) &&
 		tcp_lro_rx_bridged(lc->ifp, m, &po);
 
 	/* Store time this entry was allocated. */

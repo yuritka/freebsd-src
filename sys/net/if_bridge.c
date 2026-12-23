@@ -907,7 +907,7 @@ bridge_clone_create(struct if_clone *ifc, char *name, size_t len,
 	ifp->if_bridge_input = bridge_input;
 
 	BRIDGE_LIST_LOCK();
-	atomic_add_int(&V_if_bridge_count, 1);
+	atomic_add_int(&if_bridge_count, 1);
 	LIST_INSERT_HEAD(&V_bridge_list, sc, sc_list);
 	BRIDGE_LIST_UNLOCK();
 	*ifpp = ifp;
@@ -959,7 +959,7 @@ bridge_clone_destroy(struct if_clone *ifc, struct ifnet *ifp, uint32_t flags)
 
 	BRIDGE_LIST_LOCK();
 	LIST_REMOVE(sc, sc_list);
-	atomic_subtract_int(&V_if_bridge_count, 1);
+	atomic_subtract_int(&if_bridge_count, 1);
 	BRIDGE_LIST_UNLOCK();
 
 	bstp_detach(&sc->sc_stp);

@@ -303,7 +303,7 @@ int	ifqmaxlen = IFQ_MAXLEN;
 VNET_DEFINE(struct ifnethead, ifnet);	/* depend on static init XXX */
 VNET_DEFINE(struct ifgrouphead, ifg_head);
 /* Bridge instances; advisory LRO fast-path guard, not a synch gate. */
-VNET_DEFINE(u_int, if_bridge_count);
+u_int if_bridge_count;
 
 /* Table of ifnet by index. */
 static int if_index;

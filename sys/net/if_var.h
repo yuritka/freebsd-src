@@ -517,12 +517,11 @@ if_t ifnet_byindexgen(uint16_t idx, uint16_t gen);
 
 VNET_DECLARE(struct ifnethead, ifnet);
 VNET_DECLARE(struct ifgrouphead, ifg_head);
-VNET_DECLARE(u_int, if_bridge_count);
 VNET_DECLARE(if_t, loif);	/* first loopback interface */
+extern u_int if_bridge_count;
 
 #define	V_ifnet			VNET(ifnet)
 #define	V_ifg_head		VNET(ifg_head)
-#define V_if_bridge_count	VNET(if_bridge_count)
 #define	V_loif			VNET(loif)
 
 #ifdef MCAST_VERBOSE

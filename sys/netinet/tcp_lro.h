@@ -146,7 +146,8 @@ struct lro_entry {
 	uint16_t		flags : 12,	/* 12 TCP header bits */
 				timestamp : 1,
 				needs_merge : 1,
-				reserved : 2;	/* unused */
+				bypass : 1,	/* deliver original packets */
+				reserved : 1;	/* unused */
 	struct bintime		alloc_time;	/* time when entry was allocated */
 };
 

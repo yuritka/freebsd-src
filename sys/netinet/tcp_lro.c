@@ -57,6 +57,7 @@
 #include <net/if_types.h>
 #include <net/infiniband.h>
 #include <net/if_lagg.h>
+#include <net/if_vlan_var.h>
 
 #include <netinet/in_systm.h>
 #include <netinet/in.h>
@@ -76,6 +77,7 @@
 #include <netinet/udp.h>
 #include <netinet6/ip6_var.h>
 
+#include <machine/atomic.h>
 #include <machine/in_cksum.h>
 
 static MALLOC_DEFINE(M_LRO, "LRO", "LRO control structures");
@@ -1120,13 +1122,53 @@ again:
 	}
 }
 
+/*
+ * Classify once when creating an LRO entry. Keep the decision until flush.
+ * A topology change can therefore cause transient oversized-packet drops;
+ * the network epoch protects pointer lifetimes, not config consistency.
+ */
+static bool
+tcp_lro_rx_bridged(struct ifnet *ifp, const struct mbuf *m,
+		const struct lro_parser *outer)
+{
+	const struct ether_header *eh;
+	struct lagg_port *lp;
+	struct ifnet *vif;
+
+	NET_EPOCH_ASSERT();
+	for (;;) {
+		if (ifp->if_bridge != NULL)
+			return (true);
+		lp = ifp->if_lagg;
+		if (lp == NULL)
+			break;
+		if (lp->lp_detaching != 0)
+			return (true);
+		ifp = lp->lp_softc->sc_ifp;
+	}
+	eh = mtod(m, const struct ether_header *);
+	if ((m->m_flags & M_VLANTAG) == 0 &&
+			eh->ether_type != htons(ETHERTYPE_VLAN))
+		return (false);
+	vif = VLAN_DEVAT(ifp, ntohs(outer->data.vlan_id));
+	return (vif != NULL && vif->if_bridge != NULL);
+}
+
 static void
 tcp_lro_flush(struct lro_ctrl *lc, struct lro_entry *le)
 {
+	struct mbuf *m, *next;
 
 	/* Only optimise if there are multiple packets waiting. */
 	NET_EPOCH_ASSERT();
-	if (tcp_lro_flush_tcphpts == NULL ||
+	if (le->bypass) {
+		for (m = le->m_head; m != NULL; m = next) {
+			next = m->m_nextpkt;
+			m->m_nextpkt = NULL;
+			lc->lro_queued++;
+			(*lc->ifp->if_input)(lc->ifp, m);
+		}
+	} else if (tcp_lro_flush_tcphpts == NULL ||
 	    tcp_lro_flush_tcphpts(lc, le) != 0) {
 		tcp_lro_condense(lc, le);
 		tcp_flush_out_entry(lc, le);
@@ -1381,7 +1423,7 @@ tcp_lro_rx_common(struct lro_ctrl *lc, struct mbuf *m, uint32_t csum, bool use_h
 			continue;
 
 		/* Check if no data and old ACK. */
-		if (tcp_data_len == 0 &&
+		if (tcp_data_len == 0 && !le->bypass &&
 		    SEQ_LT(ntohl(th->th_ack), ntohl(le->ack_seq))) {
 			m_freem(m);
 			return (0);
@@ -1406,6 +1448,14 @@ tcp_lro_rx_common(struct lro_ctrl *lc, struct mbuf *m, uint32_t csum, bool use_h
 	/* Make sure the headers are set. */
 	le->inner = pi;
 	le->outer = po;
+
+	/*
+	 * No bridge topology walk on systems w/o bridge instances.
+	 * Existing entries retain their decision, incl. across transitions.
+	 */
+	le->bypass = __predict_false(
+		atomic_load_acq_int(&V_if_bridge_count) != 0) &&
+		tcp_lro_rx_bridged(lc->ifp, m, &po);
 
 	/* Store time this entry was allocated. */
 	le->alloc_time = lc->lro_last_queue_time;

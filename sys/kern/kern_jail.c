@@ -124,6 +124,7 @@ struct prison prison0 = {
 	.pr_flags	= PR_HOST|_PR_IP_SADDRSEL,
 #endif
 	.pr_allow	= PR_ALLOW_PRISON0,
+	.pr_jid_subtree_size	= 0,
 };
 _Static_assert((PR_ALLOW_PRISON0 & ~PR_ALLOW_ALL_STATIC) == 0,
     "Bits enabled in PR_ALLOW_PRISON0 that are not statically reserved");
@@ -147,25 +148,27 @@ struct jailsys_flags {
  */
 TASKQUEUE_DEFINE_THREAD(jail_remove);
 
-/* allprison, allprison_racct, jid index and lastprid are protected by allprison_lock. */
+/* allprison, allprison_racct, jid index are protected by allprison_lock. */
 struct	sx allprison_lock;
 SX_SYSINIT(allprison_lock, &allprison_lock, "allprison");
 struct	prisonlist allprison = TAILQ_HEAD_INITIALIZER(allprison);
 static RB_HEAD(prison_jid_tree, prison) prison_jids =
 	RB_INITIALIZER(&prison_jids);
 LIST_HEAD(, prison_racct) allprison_racct;
-int	lastprid = 0;
-int	lastdeadid = 0;
 
 static int prison_jid_cmp(const struct prison *a, const struct prison *b);
 static void prison_jid_insert(struct prison *pr);
 static void prison_jid_remove(struct prison *pr);
 static struct prison * prison_lookup(int prid);
 static struct prison * prison_lookup_gt(int prid);
+static bool prison_jid_refresh_subtree_size(struct prison *pr);
+
+#undef RB_AUGMENT_CHECK
+#define RB_AUGMENT_CHECK(pr) prison_jid_refresh_subtree_size(pr)
+
 RB_GENERATE_STATIC(prison_jid_tree, prison, pr_jidlink, prison_jid_cmp);
 
-static int get_next_prid(struct prison **insprp);
-static int get_next_deadid(struct prison **insprp);
+static int find_prid_gap(unsigned max);
 static int do_jail_attach(struct thread *td, struct prison *pr, int *drflagsp);
 static int prison_attach_thread_single(struct thread *td);
 static void prison_attach_thread_single_end(struct thread *td);
@@ -368,6 +371,24 @@ prison_lookup_gt(int prid)
 			pr = RB_RIGHT(pr, pr_jidlink);
 	}
 	return (next);
+}
+
+/* Recompute jid subtree size; update when changed */
+static bool
+prison_jid_refresh_subtree_size(struct prison *pr)
+{
+	struct prison *left, *right;
+	unsigned latest_size;
+
+	left = RB_LEFT(pr, pr_jidlink);
+	right = RB_RIGHT(pr, pr_jidlink);
+
+	latest_size = 1 + (left != NULL ? left->pr_jid_subtree_size : 0) +
+		(right != NULL ? right->pr_jid_subtree_size : 0);
+	if (latest_size == pr->pr_jid_subtree_size)
+		return (false);
+	pr->pr_jid_subtree_size = latest_size;
+	return (true);
 }
 
 /*
@@ -1127,7 +1148,7 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 #endif
 	struct vfsopt *opt;
 	struct vfsoptlist *opts;
-	struct prison *pr, *deadpr, *dinspr, *inspr, *mypr, *ppr, *tpr;
+	struct prison *pr, *deadpr, *inspr, *mypr, *ppr, *tpr;
 	struct ucred *jdcred;
 	struct vnode *root;
 	char *domain, *errmsg, *host, *name, *namelc, *p, *path, *uuid;
@@ -1856,7 +1877,7 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 			 * This may cause some confusion to user space, but
 			 * only to those listing dying jails.
 			 */
-			deadid = get_next_deadid(&dinspr);
+			deadid = find_prid_gap(JAIL_MAX);
 			if (deadid == 0) {
 				error = EAGAIN;
 				vfs_opterror(opts, "no available jail IDs");
@@ -1865,26 +1886,26 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 			mtx_lock(&deadpr->pr_mtx);
 			prison_jid_remove(deadpr);
 			deadpr->pr_id = deadid;
+			deadpr->pr_jid_subtree_size = 0;
 			prison_jid_insert(deadpr);
 			mtx_unlock(&deadpr->pr_mtx);
-			if (dinspr == deadpr)
-				inspr = deadpr;
-			else {
-				inspr = TAILQ_NEXT(deadpr, pr_list);
-				TAILQ_REMOVE(&allprison, deadpr, pr_list);
-				if (dinspr != NULL)
-					TAILQ_INSERT_AFTER(&allprison, dinspr,
-					    deadpr, pr_list);
-				else
-					TAILQ_INSERT_HEAD(&allprison, deadpr,
-					    pr_list);
-			}
+			inspr = prison_lookup_gt(deadid);
+			TAILQ_REMOVE(&allprison, deadpr, pr_list);
+			if (inspr != NULL)
+				TAILQ_INSERT_BEFORE(inspr, deadpr, pr_list);
+			else
+				TAILQ_INSERT_TAIL(&allprison, deadpr, pr_list);
+			inspr = prison_lookup_gt(jid);
 			PRISON_JID_ASSERT_ORDER(deadpr);
 		}
-		if (jid == 0 && (jid = get_next_prid(&inspr)) == 0) {
-			error = EAGAIN;
-			vfs_opterror(opts, "no available jail IDs");
-			goto done_deref;
+		if (jid == 0) {
+			jid = find_prid_gap(JAIL_MAX);
+			if (jid == 0) {
+				error = EAGAIN;
+				vfs_opterror(opts, "no available jail IDs");
+				goto done_deref;
+			}
+			inspr = prison_lookup_gt(jid);
 		}
 
 		pr = malloc(sizeof(*pr), M_PRISON, M_WAITOK | M_ZERO);
@@ -2542,112 +2563,49 @@ kern_jail_set(struct thread *td, struct uio *optuio, int flags)
 }
 
 /*
- * Find the next available prison ID.  Return the ID on success, or zero
- * on failure.  Also set a pointer to the allprison list entry the prison
- * should be inserted before.
+ * prison_jid_tree's each node is augmented with subtree size
+ * Since prison ids are spread from 1..JAIL_MAX, we can use RB tree to find
+ * a missing prid in the sequence of 1..lastjid
+ * Take an example RB tree below (node is defined as prid[subtree size]):
+ *              7[10]
+ *             /      \
+ *         4[6]         10[3]
+ *        /  \         /  \
+ *     2[3]  5[2]    8[1]  12[1]
+ *   /  \     \
+ *1[1] 3[1]    6[1]
+ * This RB tree defines seq 1..12 with missing prid 9 and 11
+ * When we at the root (7), looking ahead at the left subtree we can always
+ * identify if left subtree has a missing prids: left.subtree_size < root.pr_id-1
+ * At the root, min is 1. Whenever we walk to the left, min doesn't change.
+ * However, as we step to the right, min = root.pr_id+1
+ * We walk the tree until we reached the bottom by tracking min - missing prid
  */
 static int
-get_next_prid(struct prison **insprp)
+find_prid_gap(unsigned max)
 {
-	struct prison *inspr;
-	int jid, maxid;
+	struct prison *pr, *npr;
+	unsigned size;
+	unsigned min = 1;
 
-	jid = lastprid % JAIL_MAX + 1;
-	if (TAILQ_EMPTY(&allprison) ||
-	    TAILQ_LAST(&allprison, prisonlist)->pr_id < jid) {
-		/*
-		 * A common case is for all jails to be implicitly numbered,
-		 * which means they'll go on the end of the list, at least
-		 * for the first JAIL_MAX times.
-		 */
-		inspr = NULL;
-	} else {
-		/*
-		 * Take two passes through the allprison list: first starting
-		 * with the proposed jid, then ending with it.
-		 */
-		for (maxid = JAIL_MAX; maxid != 0; ) {
-			TAILQ_FOREACH(inspr, &allprison, pr_list) {
-				if (inspr->pr_id < jid)
-					continue;
-				if (inspr->pr_id > jid) {
-					/* Found an opening. */
-					maxid = 0;
-					break;
-				}
-				if (++jid > maxid) {
-					if (lastprid == maxid || lastprid == 0)
-					{
-						/*
-						 * The entire legal range
-						 * has been traversed
-						 */
-						return 0;
-					}
-					/* Try again from the start. */
-					jid = 1;
-					maxid = lastprid;
-					break;
-				}
-			}
-			if (inspr == NULL) {
-				/* Found room at the end of the list. */
-				break;
-			}
+	if (min > max)
+		return (0);
+	if (max > JAIL_MAX)
+		max = JAIL_MAX;
+
+	for (pr = RB_ROOT(&prison_jids); pr != NULL; pr = npr) {
+		KASSERT(pr->pr_id >= min,
+		    ("%s: pr_id %u < min %u", __func__, pr->pr_id, min));
+		npr = RB_LEFT(pr, pr_jidlink);
+		size = (npr != NULL) ? npr->pr_jid_subtree_size : 0;
+		if (size >= pr->pr_id - min) {
+			min = pr->pr_id + 1;
+			if (min > max)
+				return (0);
+			npr = RB_RIGHT(pr, pr_jidlink);
 		}
 	}
-	*insprp = inspr;
-	lastprid = jid;
-	return (jid);
-}
-
-/*
- * Find the next available ID for a renumbered dead prison.  This is the same
- * as get_next_prid, but counting backward from the end of the range.
- */
-static int
-get_next_deadid(struct prison **dinsprp)
-{
-	struct prison *dinspr;
-	int deadid, minid;
-
-	deadid = lastdeadid ? lastdeadid - 1 : JAIL_MAX;
-	/*
-	 * Take two reverse passes through the allprison list: first
-	 * starting with the proposed deadid, then ending with it.
-	 */
-	for (minid = 1; minid != 0; ) {
-		TAILQ_FOREACH_REVERSE(dinspr, &allprison, prisonlist, pr_list) {
-			if (dinspr->pr_id > deadid)
-				continue;
-			if (dinspr->pr_id < deadid) {
-				/* Found an opening. */
-				minid = 0;
-				break;
-			}
-			if (--deadid < minid) {
-				if (lastdeadid == minid || lastdeadid == 0)
-				{
-					/*
-					 * The entire legal range
-					 * has been traversed
-					 */
-					return 0;
-				}
-				/* Try again from the end. */
-				deadid = JAIL_MAX;
-				minid = lastdeadid;
-				break;
-			}
-		}
-		if (dinspr == NULL) {
-			/* Found room at the beginning of the list. */
-			break;
-		}
-	}
-	*dinsprp = dinspr;
-	lastdeadid = deadid;
-	return (deadid);
+	return ((min <= max) ? min : 0);
 }
 
 /*

@@ -278,6 +278,7 @@ typedef enum {
 struct prison {
 	TAILQ_ENTRY(prison) pr_list;			/* (a) all prisons */
 	RB_ENTRY(prison) pr_jidlink;			/* (a) JID index */
+	unsigned	 pr_jid_subtree_size;		/* (a) JID subtree size */
 	int		 pr_id;				/* (c) prison id */
 	volatile u_int	 pr_ref;			/* (r) refcount */
 	volatile u_int	 pr_uref;			/* (r) user (alive) refcount */
